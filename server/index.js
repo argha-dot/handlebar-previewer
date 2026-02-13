@@ -27,57 +27,134 @@ if (!fs.existsSync(resolvedDir)) {
   process.exit(1);
 }
 
-console.log(`Watching templates in: ${resolvedDir}`);
+// Auto-detect the partials directory name
+const PARTIALS_DIRS = ["shared", "partials", "_partials"];
+const detectedPartialsDirs = PARTIALS_DIRS.filter((name) =>
+  fs.existsSync(path.join(resolvedDir, name)),
+);
 
-// --- helpers -----------------------------------------------------------
+console.log(`Watching templates in: ${resolvedDir}`);
+console.log(
+  `Partials directories: ${detectedPartialsDirs.length ? detectedPartialsDirs.join(", ") : "(none found)"}`,
+);
+
+// --- Partials ----------------------------------------------------------
 
 /**
- * Register every .hbs / .handlebars file as a Handlebars partial.
- * The partial name is the relative path minus extension, using forward slashes.
- * e.g.  partials/header.hbs  →  {{> partials/header }}
- *       _footer.hbs          →  {{> _footer }}
- *       welcome.hbs          →  {{> welcome }}
+ * Register every .hbs/.handlebars file inside the partials directories.
+ * Registered by FILENAME only (no folder prefix) so templates can use:
+ *   {{> header}}  or  {{#> container}} … {{/container}}
  */
 function registerPartials() {
-  // Clear previously registered partials so renames/deletes are reflected
   const existing = Handlebars.partials;
   for (const key of Object.keys(existing)) {
     Handlebars.unregisterPartial(key);
   }
 
-  const patterns = ["**/*.hbs", "**/*.handlebars"];
-  const files = [];
-  for (const p of patterns) {
-    files.push(...glob.sync(p, { cwd: resolvedDir, nodir: true }));
-  }
-
   const registered = [];
-  for (const f of [...new Set(files)]) {
-    const name = f.replace(/\\+/g, "/").replace(/\.(hbs|handlebars)$/, "");
-    const source = fs.readFileSync(path.join(resolvedDir, f), "utf-8");
-    Handlebars.registerPartial(name, source);
-    registered.push(name);
+
+  for (const dirName of detectedPartialsDirs) {
+    const partialsPath = path.join(resolvedDir, dirName);
+    const patterns = ["**/*.hbs", "**/*.handlebars"];
+    const files = [];
+    for (const p of patterns) {
+      files.push(...glob.sync(p, { cwd: partialsPath, nodir: true }));
+    }
+
+    for (const f of [...new Set(files)]) {
+      const name = path.basename(f).replace(/\.(hbs|handlebars)$/, "");
+      const source = fs.readFileSync(path.join(partialsPath, f), "utf-8");
+      Handlebars.registerPartial(name, source);
+      registered.push(name);
+    }
   }
 
-  console.log(`Registered ${registered.length} partial(s): ${registered.join(", ")}`);
+  console.log(
+    `Registered ${registered.length} partial(s): ${registered.join(", ")}`,
+  );
   return registered;
 }
 
-// Register partials on startup
 registerPartials();
 
-function discoverTemplates() {
-  const patterns = ["**/*.hbs", "**/*.handlebars", "**/*.html"];
-  const files = [];
-  for (const p of patterns) {
-    files.push(...glob.sync(p, { cwd: resolvedDir, nodir: true }));
+// --- Custom helpers (stubs for preview) --------------------------------
+
+Handlebars.registerHelper("cents-to-dollars", (cents) => {
+  const val = Number(cents);
+  if (isNaN(val)) return cents;
+  return (val / 100).toFixed(2);
+});
+
+Handlebars.registerHelper("format-date", (date, format) => {
+  if (!date) return "";
+  try {
+    const d = new Date(date);
+    if (isNaN(d.getTime())) return String(date);
+    return d.toLocaleDateString("en-US", {
+      year: "numeric",
+      month: "long",
+      day: "numeric",
+    });
+  } catch {
+    return String(date);
   }
-  // dedupe
-  return [...new Set(files)].sort();
+});
+
+Handlebars.registerHelper("stringify-month", (month) => {
+  const months = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+  ];
+  const idx = Number(month);
+  if (isNaN(idx) || idx < 0 || idx > 11) return String(month);
+  return months[idx];
+});
+
+Handlebars.registerHelper("greater-than", (a, b) => {
+  return Number(a) > Number(b);
+});
+
+// --- Template discovery ------------------------------------------------
+
+/**
+ * Discover email template folders.
+ * A valid template folder contains html.handlebars and/or plain.handlebars.
+ * Skips partials directories and loose files.
+ */
+function discoverTemplates() {
+  const skip = new Set([...detectedPartialsDirs]);
+  const entries = fs.readdirSync(resolvedDir, { withFileTypes: true });
+  const templates = [];
+
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    if (skip.has(entry.name)) continue;
+
+    const folderPath = path.join(resolvedDir, entry.name);
+    const hasHtml = fs.existsSync(path.join(folderPath, "html.handlebars"));
+    const hasPlain = fs.existsSync(path.join(folderPath, "plain.handlebars"));
+
+    if (hasHtml || hasPlain) {
+      templates.push({ name: entry.name, hasHtml, hasPlain });
+    }
+  }
+
+  return templates.sort((a, b) => a.name.localeCompare(b.name));
 }
 
-function readTemplate(relativePath) {
-  const full = path.join(resolvedDir, relativePath);
+function readTemplate(folder, variant) {
+  const filename = variant === "plain" ? "plain.handlebars" : "html.handlebars";
+  const full = path.join(resolvedDir, folder, filename);
   return fs.readFileSync(full, "utf-8");
 }
 
@@ -87,22 +164,17 @@ function renderTemplate(source, data) {
 }
 
 /**
- * Try to find a companion JSON data file for a template.
- * e.g. welcome.hbs  →  welcome.json  or  welcome.data.json
+ * Load sample data — looks for data.json in the template folder.
  */
-function findSampleData(relativePath) {
-  const dir = path.join(resolvedDir, path.dirname(relativePath));
-  const base = path.basename(relativePath, path.extname(relativePath));
-
+function loadTemplateData(folder) {
   const candidates = [
-    path.join(dir, `${base}.json`),
-    path.join(dir, `${base}.data.json`),
+    path.join(resolvedDir, folder, "data.json"),
+    path.join(resolvedDir, folder, "sample.json"),
   ];
-
-  for (const c of candidates) {
-    if (fs.existsSync(c)) {
+  for (const f of candidates) {
+    if (fs.existsSync(f)) {
       try {
-        return JSON.parse(fs.readFileSync(c, "utf-8"));
+        return JSON.parse(fs.readFileSync(f, "utf-8"));
       } catch {
         return {};
       }
@@ -133,35 +205,44 @@ function broadcast(event, data) {
   }
 }
 
-// Watch for file changes — re-register partials on every change
 chokidar.watch(resolvedDir, { ignoreInitial: true }).on("all", (ev, fp) => {
   console.log(`[${ev}] ${fp}`);
-  registerPartials();
-  broadcast("change", { event: ev, file: path.relative(resolvedDir, fp) });
+  // Re-register partials when any file in a partials dir changes
+  const rel = path.relative(resolvedDir, fp);
+  if (
+    detectedPartialsDirs.some(
+      (d) => rel.startsWith(d + path.sep) || rel.startsWith(d + "/"),
+    )
+  ) {
+    registerPartials();
+  }
+  broadcast("change", { event: ev, file: rel });
 });
 
 // --- API routes --------------------------------------------------------
 
-// List all registered partials
+// List all template folders
+app.get("/api/templates", (_req, res) => {
+  const templates = discoverTemplates();
+  res.json({ dir: resolvedDir, templates });
+});
+
+// List registered partials
 app.get("/api/partials", (_req, res) => {
   const names = Object.keys(Handlebars.partials).sort();
   res.json({ partials: names });
 });
 
-// List all templates
-app.get("/api/templates", (_req, res) => {
-  const files = discoverTemplates();
-  res.json({ dir: resolvedDir, files });
-});
+// Get a specific template — ?variant=html|plain (defaults to html)
+app.get("/api/templates/:folder", (req, res) => {
+  const { folder } = req.params;
+  const variant = req.query.variant === "plain" ? "plain" : "html";
 
-// Get raw source + rendered HTML for a template
-app.get("/api/templates/:name(*)", (req, res) => {
-  const name = req.params.name;
   try {
-    const source = readTemplate(name);
-    const sampleData = findSampleData(name);
-    const html = renderTemplate(source, sampleData);
-    res.json({ name, source, html, sampleData });
+    const source = readTemplate(folder, variant);
+    const sampleData = loadTemplateData(folder);
+    const rendered = renderTemplate(source, sampleData);
+    res.json({ folder, variant, source, html: rendered, sampleData });
   } catch (err) {
     res.status(404).json({ error: err.message });
   }
@@ -169,11 +250,11 @@ app.get("/api/templates/:name(*)", (req, res) => {
 
 // Render with custom data
 app.post("/api/render", (req, res) => {
-  const { template, data } = req.body;
+  const { folder, variant, data } = req.body;
   try {
-    const source = readTemplate(template);
-    const html = renderTemplate(source, data || {});
-    res.json({ html });
+    const source = readTemplate(folder, variant || "html");
+    const rendered = renderTemplate(source, data || {});
+    res.json({ html: rendered });
   } catch (err) {
     res.status(400).json({ error: err.message });
   }

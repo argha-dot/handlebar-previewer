@@ -5,6 +5,7 @@ export default function App() {
   const [dir, setDir] = useState("");
   const [selected, setSelected] = useState(null);
   const [preview, setPreview] = useState(null);
+  const [variant, setVariant] = useState("html"); // "html" | "plain"
   const [viewport, setViewport] = useState("desktop");
   const [showSource, setShowSource] = useState(false);
   const [showData, setShowData] = useState(false);
@@ -16,7 +17,7 @@ export default function App() {
     try {
       const res = await fetch("/api/templates");
       const json = await res.json();
-      setTemplates(json.files);
+      setTemplates(json.templates);
       setDir(json.dir);
     } catch (err) {
       console.error("Failed to load templates", err);
@@ -24,16 +25,22 @@ export default function App() {
   }, []);
 
   // Fetch & render a single template
-  const loadPreview = useCallback(async (name) => {
-    try {
-      const res = await fetch(`/api/templates/${encodeURIComponent(name)}`);
-      const json = await res.json();
-      setPreview(json);
-      setDataJson(JSON.stringify(json.sampleData, null, 2));
-    } catch (err) {
-      console.error("Failed to load preview", err);
-    }
-  }, []);
+  const loadPreview = useCallback(
+    async (name, v) => {
+      const useVariant = v || variant;
+      try {
+        const res = await fetch(
+          `/api/templates/${encodeURIComponent(name)}?variant=${useVariant}`,
+        );
+        const json = await res.json();
+        setPreview(json);
+        setDataJson(JSON.stringify(json.sampleData, null, 2));
+      } catch (err) {
+        console.error("Failed to load preview", err);
+      }
+    },
+    [variant],
+  );
 
   // Re-render with custom data
   const reRender = useCallback(async () => {
@@ -43,14 +50,14 @@ export default function App() {
       const res = await fetch("/api/render", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ template: selected, data }),
+        body: JSON.stringify({ folder: selected, variant, data }),
       });
       const json = await res.json();
       setPreview((prev) => ({ ...prev, html: json.html }));
     } catch (err) {
       console.error("Render error", err);
     }
-  }, [selected, dataJson]);
+  }, [selected, variant, dataJson]);
 
   // Initial load
   useEffect(() => {
@@ -67,20 +74,30 @@ export default function App() {
     return () => es.close();
   }, [loadTemplates, loadPreview, selected]);
 
-  // Write HTML into iframe
+  // Write HTML into iframe (only for html variant)
   useEffect(() => {
-    if (!preview?.html || !iframeRef.current) return;
+    if (!preview?.html || !iframeRef.current || showSource) return;
+    if (variant === "plain") return; // plain text doesn't use iframe
     const doc = iframeRef.current.contentDocument;
     doc.open();
     doc.write(preview.html);
     doc.close();
-  }, [preview?.html, showSource]);
+  }, [preview?.html, showSource, variant]);
 
   const handleSelect = (name) => {
     setSelected(name);
     setShowSource(false);
     loadPreview(name);
   };
+
+  const handleVariantChange = (v) => {
+    setVariant(v);
+    setShowSource(false);
+    if (selected) loadPreview(selected, v);
+  };
+
+  // Find the selected template's metadata
+  const selectedMeta = templates.find((t) => t.name === selected);
 
   return (
     <div className="app">
@@ -91,11 +108,11 @@ export default function App() {
         <ul className="template-list">
           {templates.map((t) => (
             <li
-              key={t}
-              className={t === selected ? "active" : ""}
-              onClick={() => handleSelect(t)}
+              key={t.name}
+              className={t.name === selected ? "active" : ""}
+              onClick={() => handleSelect(t.name)}
             >
-              {t}
+              {t.name}
             </li>
           ))}
           {templates.length === 0 && (
@@ -112,15 +129,46 @@ export default function App() {
           <>
             <div className="toolbar">
               <h3>{selected}</h3>
+
+              {/* Variant toggle */}
+              <div className="variant-toggle">
+                <button
+                  className={variant === "html" ? "active" : ""}
+                  disabled={selectedMeta && !selectedMeta.hasHtml}
+                  onClick={() => handleVariantChange("html")}
+                >
+                  HTML
+                </button>
+                <button
+                  className={variant === "plain" ? "active" : ""}
+                  disabled={selectedMeta && !selectedMeta.hasPlain}
+                  onClick={() => handleVariantChange("plain")}
+                >
+                  Plain
+                </button>
+              </div>
+
+              <span className="toolbar-sep" />
+
               <button
-                className={viewport === "desktop" && !showSource ? "active" : ""}
-                onClick={() => { setViewport("desktop"); setShowSource(false); }}
+                className={
+                  viewport === "desktop" && !showSource ? "active" : ""
+                }
+                onClick={() => {
+                  setViewport("desktop");
+                  setShowSource(false);
+                }}
               >
                 Desktop
               </button>
               <button
-                className={viewport === "mobile" && !showSource ? "active" : ""}
-                onClick={() => { setViewport("mobile"); setShowSource(false); }}
+                className={
+                  viewport === "mobile" && !showSource ? "active" : ""
+                }
+                onClick={() => {
+                  setViewport("mobile");
+                  setShowSource(false);
+                }}
               >
                 Mobile
               </button>
@@ -142,6 +190,10 @@ export default function App() {
               {showSource ? (
                 <div className="source-view">
                   <pre>{preview.source}</pre>
+                </div>
+              ) : variant === "plain" ? (
+                <div className="source-view">
+                  <pre className="plain-preview">{preview.html}</pre>
                 </div>
               ) : (
                 <div className={`preview-frame-wrap ${viewport}`}>
