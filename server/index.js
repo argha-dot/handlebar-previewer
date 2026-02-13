@@ -31,6 +31,41 @@ console.log(`Watching templates in: ${resolvedDir}`);
 
 // --- helpers -----------------------------------------------------------
 
+/**
+ * Register every .hbs / .handlebars file as a Handlebars partial.
+ * The partial name is the relative path minus extension, using forward slashes.
+ * e.g.  partials/header.hbs  →  {{> partials/header }}
+ *       _footer.hbs          →  {{> _footer }}
+ *       welcome.hbs          →  {{> welcome }}
+ */
+function registerPartials() {
+  // Clear previously registered partials so renames/deletes are reflected
+  const existing = Handlebars.partials;
+  for (const key of Object.keys(existing)) {
+    Handlebars.unregisterPartial(key);
+  }
+
+  const patterns = ["**/*.hbs", "**/*.handlebars"];
+  const files = [];
+  for (const p of patterns) {
+    files.push(...glob.sync(p, { cwd: resolvedDir, nodir: true }));
+  }
+
+  const registered = [];
+  for (const f of [...new Set(files)]) {
+    const name = f.replace(/\\+/g, "/").replace(/\.(hbs|handlebars)$/, "");
+    const source = fs.readFileSync(path.join(resolvedDir, f), "utf-8");
+    Handlebars.registerPartial(name, source);
+    registered.push(name);
+  }
+
+  console.log(`Registered ${registered.length} partial(s): ${registered.join(", ")}`);
+  return registered;
+}
+
+// Register partials on startup
+registerPartials();
+
 function discoverTemplates() {
   const patterns = ["**/*.hbs", "**/*.handlebars", "**/*.html"];
   const files = [];
@@ -98,13 +133,20 @@ function broadcast(event, data) {
   }
 }
 
-// Watch for file changes
+// Watch for file changes — re-register partials on every change
 chokidar.watch(resolvedDir, { ignoreInitial: true }).on("all", (ev, fp) => {
   console.log(`[${ev}] ${fp}`);
+  registerPartials();
   broadcast("change", { event: ev, file: path.relative(resolvedDir, fp) });
 });
 
 // --- API routes --------------------------------------------------------
+
+// List all registered partials
+app.get("/api/partials", (_req, res) => {
+  const names = Object.keys(Handlebars.partials).sort();
+  res.json({ partials: names });
+});
 
 // List all templates
 app.get("/api/templates", (_req, res) => {
